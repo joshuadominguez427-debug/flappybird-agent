@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import enum
 import json
 import logging
@@ -968,6 +969,68 @@ class Telemetry:
             )
         return "\n".join(lines)
 
+    def write_csv(self, path: str, run_delay_ms: float) -> None:
+        columns = (
+            "run_delay_ms",
+            "episode",
+            "completed",
+            "duration_s",
+            "score_est",
+            "taps",
+            "g_hat",
+            "dv_hat",
+            "fps_eff",
+            "cycle_p50_ms",
+            "cycle_p99_ms",
+            "perc_p50_ms",
+            "perc_p99_ms",
+            "age_p50_ms",
+            "age_p99_ms",
+            "dropped",
+            "stale",
+            "play_hidden",
+            "action_errors",
+        )
+        span_s = (self.last_ns - self.first_ns) / 1e9 if self.first_ns else 0.0
+        fps_eff = (len(self.cycle_ns) - 1) / span_s if len(self.cycle_ns) > 1 and span_s > 0 else 0.0
+
+        def percentile(values: list[float], percentile_value: float) -> float:
+            return float(np.percentile(values, percentile_value)) if values else 0.0
+
+        telemetry = {
+            "run_delay_ms": run_delay_ms,
+            "fps_eff": fps_eff,
+            "cycle_p50_ms": percentile([v / 1e6 for v in self.cycle_ns], 50),
+            "cycle_p99_ms": percentile([v / 1e6 for v in self.cycle_ns], 99),
+            "perc_p50_ms": percentile([v / 1e6 for v in self.perception_ns], 50),
+            "perc_p99_ms": percentile([v / 1e6 for v in self.perception_ns], 99),
+            "age_p50_ms": percentile(self.age_ms, 50),
+            "age_p99_ms": percentile(self.age_ms, 99),
+            "dropped": self.dropped,
+            "stale": self.stale,
+            "play_hidden": self.play_hidden,
+            "action_errors": self.action_errors,
+        }
+        episodes = self.episodes or [
+            EpisodeRecord(0, span_s, 0, self.taps, False, self.g_hat, self.dv_hat)
+        ]
+        with Path(path).open("w", encoding="utf-8", newline="") as csv_file:
+            writer = csv.DictWriter(csv_file, fieldnames=columns)
+            writer.writeheader()
+            for episode in episodes:
+                writer.writerow(
+                    {
+                        **telemetry,
+                        "episode": episode.index,
+                        "completed": episode.completed,
+                        "duration_s": episode.duration_s,
+                        "score_est": episode.score_est,
+                        "taps": episode.taps,
+                        "g_hat": episode.g_hat,
+                        "dv_hat": episode.dv_hat,
+                    }
+                )
+
 
 class FlappyAgent:
     def __init__(
@@ -978,9 +1041,13 @@ class FlappyAgent:
         sensor: ScreenSensor | None = None,
         engine: ActionEngine | None = None,
         mouse_ctl: mouse.Controller | None = None,
+        inject_delay_ms: float = 0.0,
     ) -> None:
+        if not math.isfinite(inject_delay_ms) or inject_delay_ms < 0:
+            raise ValueError("inject_delay_ms debe ser finito y >= 0")
         self._cfg = config or AgentConfig()
         self._debug = debug_view
+        self._inject_delay_ms = inject_delay_ms
         self._sensor = sensor or ScreenSensor(
             self._cfg.roi, to_gray=False, target_fps=self._cfg.target_fps
         )
@@ -992,6 +1059,8 @@ class FlappyAgent:
         self._tel = Telemetry()
         self._stop_event = threading.Event()
         self._consecutive_errors = 0
+        self._timer_lock = threading.Lock()
+        self._pending_timers: set[threading.Timer] = set()
 
     @property
     def telemetry(self) -> Telemetry:
@@ -1141,15 +1210,40 @@ class FlappyAgent:
         tel.reasons[reason] = tel.reasons.get(reason, 0) + 1
         if not flap:
             return
-        try:
-            self._engine.tap_key(cfg.key)
-        except ActionEngineError as exc:
-            tel.action_errors += 1
-            logger.warning("acción rechazada: %s", exc)
-        else:
+        if self._inject_delay_ms > 0:
+            self._schedule_delayed_tap(cfg.key)
             self._brain.notify_tap(now_ns)
             tel.taps += 1
             self._episode.taps += 1
+        else:
+            try:
+                self._engine.tap_key(cfg.key)
+            except ActionEngineError as exc:
+                tel.action_errors += 1
+                logger.warning("acción rechazada: %s", exc)
+            else:
+                self._brain.notify_tap(now_ns)
+                tel.taps += 1
+                self._episode.taps += 1
+
+    def _schedule_delayed_tap(self, key: str) -> None:
+        timer: threading.Timer
+
+        def dispatch() -> None:
+            try:
+                self._engine.tap_key(key)
+            except ActionEngineError as exc:
+                self._tel.action_errors += 1
+                logger.warning("acción retrasada rechazada: %s", exc)
+            finally:
+                with self._timer_lock:
+                    self._pending_timers.discard(timer)
+
+        timer = threading.Timer(self._inject_delay_ms / 1000.0, dispatch)
+        timer.daemon = True
+        with self._timer_lock:
+            self._pending_timers.add(timer)
+            timer.start()
 
     def _start_listener(self) -> keyboard.Listener | None:
         def on_press(key: keyboard.Key | keyboard.KeyCode | None) -> None:
@@ -1258,6 +1352,15 @@ class FlappyAgent:
         return np.hstack((img, panel))
 
     def _shutdown(self, listener: keyboard.Listener | None) -> None:
+        with self._timer_lock:
+            pending_timers = tuple(self._pending_timers)
+            for timer in pending_timers:
+                timer.cancel()
+        for timer in pending_timers:
+            if timer.ident is not None:
+                timer.join()
+        with self._timer_lock:
+            self._pending_timers.clear()
         dyn = self._brain.dynamics
         if self._episode.active:
             idx = len(self._tel.episodes) + 1
@@ -1324,12 +1427,22 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--ground-top", type=int, default=None)
     p.add_argument("--delay", type=float, default=3.0, help="segundos antes de empezar")
     p.add_argument("--duration", type=float, default=None, help="detener tras N segundos")
+    p.add_argument(
+        "--inject-delay-ms",
+        type=float,
+        default=0.0,
+        help="demora artificial de taps en milisegundos (0 = desactivada)",
+    )
+    p.add_argument("--csv-out", default=None, help="exporta episodios y telemetría a CSV")
     args = p.parse_args(argv)
 
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO,
         format="%(levelname)s %(name)s: %(message)s",
     )
+
+    if not math.isfinite(args.inject_delay_ms) or args.inject_delay_ms < 0:
+        p.error("--inject-delay-ms debe ser finito y >= 0")
 
     if args.delay > 0:
         print(f"Enfoca la ventana del juego en {args.delay:.1f}s...")
@@ -1364,7 +1477,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Snapshot guardado -> {args.snapshot}")
         return 0
 
-    FlappyAgent(cfg, debug_view=args.debug).run(args.duration, start_delay_s=0.0)
+    agent = FlappyAgent(cfg, debug_view=args.debug, inject_delay_ms=args.inject_delay_ms)
+    telemetry = agent.run(args.duration, start_delay_s=0.0)
+    if args.csv_out:
+        telemetry.write_csv(args.csv_out, args.inject_delay_ms)
     return 0
 
 
