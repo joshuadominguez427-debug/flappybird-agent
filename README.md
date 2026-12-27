@@ -40,8 +40,11 @@ python flappy_agent.py --no-dyn         # sin estimación online de g/Δv (valor
 python flappy_agent.py --manual-roi     # usar el ROI fijo de AgentConfig
 python flappy_agent.py --config cfg.json  # overrides de AgentConfig en JSON
 python flappy_agent.py --snapshot roi.png # guardar un PNG del ROI y salir
+python flappy_agent.py --inject-delay-ms 80 --csv-out run.csv # simular latencia y exportar CSV
 python flappy_agent.py --help           # todas las opciones
 ```
+
+`--inject-delay-ms` retrasa el despacho de cada tap con un timer, sin detener el bucle de visión; su valor predeterminado es `0`. `--csv-out` escribe una fila por episodio con sus datos y la telemetría agregada de la ejecución.
 
 ## Archivos
 
