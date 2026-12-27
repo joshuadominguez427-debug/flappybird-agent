@@ -46,17 +46,26 @@ python flappy_agent.py --help           # todas las opciones
 
 `--inject-delay-ms` retrasa el despacho de cada tap con un timer, sin detener el bucle de visión; su valor predeterminado es `0`. `--csv-out` escribe una fila por episodio con sus datos y la telemetría agregada de la ejecución.
 
+Para resumir las ejecuciones nominales y E5 guardadas como `e1_nominal.csv` y `e5_*ms.csv`, y generar la curva de latencia:
+
+```powershell
+python analyze_e5.py
+```
+
+El script imprime las estadísticas por nivel y crea `e5_latency_curve.png`; acepta `--input-dir` y `--output` para cambiar la carpeta de entrada y el archivo de gráfica.
+
 ## Archivos
 
 | Archivo | Qué hace |
 |---|---|
 | `flappy_agent.py` | Agente principal: percepción HSV, estimador de dinámica, política, detector de estado del juego (READY/PLAY), telemetría y CLI |
+| `analyze_e5.py` | Análisis estadístico y gráfica de la curva de latencia E5 desde los CSV de episodios |
 | `vision_buffer.py` | Captura de pantalla con MSS en un hilo, con frames fechados para medir la edad de la observación |
 | `action_engine.py` | Envío de teclas/clics con pynput y medición de latencia de la acción |
 | `auto_roi.py` | Detección automática de la ventana/región del juego en Windows y escalado de parámetros |
 | `calibrate_roi.py` | Utilidad manual: seleccionar el ROI del juego arrastrando un rectángulo sobre una captura |
 | `test_vision.py` | Prueba rápida de captura: muestra una región en escala de grises con FPS |
-| `requirements.txt` | Dependencias fijadas (MSS, NumPy, OpenCV, pynput) |
+| `requirements.txt` | Dependencias de captura, percepción, acciones y análisis estadístico/gráfico |
 
 ## Notas
 
